@@ -1,0 +1,150 @@
+# Builds the Gallery (ૐ) Android app on GitHub Actions.
+#
+# Output: a debug APK on every run; a signed release APK + AAB when the
+# release keystore secrets below are set; a GitHub Release on a v* tag.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   RELEASE_KEYSTORE_BASE64 : base64 of your .jks, key alias MUST be "upload"
+#   STORE_PASSWORD          : keystore password
+#   KEY_PASSWORD            : key password
+# Optional:
+#   GEMINI_API_KEY          : written to .env so BuildConfig gets the key
+
+name: Android Build - Gallery
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-gallery-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_PLATFORM: 'platforms;android-37.0'
+  ANDROID_BUILD_TOOLS: 'build-tools;37.0.0'
+  GRADLE_OPTS: '-Dorg.gradle.daemon=false'
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The archive lost the executable bit on gradlew.
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      # AGP 9 / Gradle 9.3.1 need JDK 17+; 21 is what AGP 9 targets.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+          log-accepted-android-sdk-licenses: true
+
+      # compileSdk 37 / targetSdk 37 is not preinstalled on the runner image.
+      - name: Install SDK platform and build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "$ANDROID_PLATFORM" "$ANDROID_BUILD_TOOLS" "platform-tools"
+          sdkmanager --list_installed
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # app/build.gradle.kts points the debug build at <root>/debug.keystore,
+      # which is git-ignored, so CI has to create it.
+      - name: Create debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Restore release keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore restored."
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::RELEASE_KEYSTORE_BASE64 not set - building the debug APK only."
+          fi
+
+      - name: Write .env (optional GEMINI_API_KEY)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
+            echo ".env written."
+          else
+            echo "No GEMINI_API_KEY secret; .env.example is used as-is."
+          fi
+
+      - name: Assemble debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Assemble release APK and AAB
+        if: steps.keystore.outputs.available == 'true'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease --stacktrace
+
+      - name: Collect outputs
+        run: |
+          mkdir -p dist
+          find app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) -print -exec cp {} dist/ \;
+          ls -l dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gallery-build-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Gradle reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-reports-${{ github.run_number }}
+          path: |
+            app/build/reports/**
+            build/reports/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Attach APKs to the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
